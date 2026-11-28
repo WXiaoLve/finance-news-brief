@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import sqlite3
 import hashlib
@@ -94,6 +95,45 @@ def mark_as_seen(conn, articles):
     conn.commit()
 
 
+def get_latest_flash_models(client):
+    """动态从 Google API 获取当前可用且按版本号降序排列的 Flash 模型列表"""
+    excluded_keywords = ("lite", "image", "audio", "tts", "exp", "preview", "001", "8b")
+    candidates = []
+
+    try:
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            short_name = name.replace("models/", "")
+            methods = getattr(m, "supported_generation_methods", None) or []
+
+            if "gemini-" not in short_name or "flash" not in short_name:
+                continue
+            if methods and "generateContent" not in methods:
+                continue
+            if any(k in short_name for k in excluded_keywords):
+                continue
+
+            match = re.search(r"gemini-(\d+(?:\.\d+)?)", short_name)
+            version = float(match.group(1)) if match else 0.0
+            candidates.append((version, short_name))
+    except Exception as e:
+        print(f"[警告] 自动获取模型列表失败，使用内置兜底列表: {e}")
+
+    # 按版本号从高到低排序去重
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    ordered = []
+    for _, model_name in candidates:
+        if model_name not in ordered:
+            ordered.append(model_name)
+
+    # 追加通用别名和已知稳定版本作为最后兜底
+    for fallback in ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+        if fallback not in ordered:
+            ordered.append(fallback)
+
+    return ordered[:5]
+
+
 def summarize_with_ai(articles):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     raw_text = "\n\n".join([
@@ -116,7 +156,9 @@ def summarize_with_ai(articles):
 新闻数据：
 {raw_text}
 """
-    models_to_try = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    models_to_try = get_latest_flash_models(client)
+    print(f"自动匹配到的候选模型队列: {models_to_try}")
+
     last_err = None
     for model_name in models_to_try:
         for attempt in range(2):
@@ -129,7 +171,7 @@ def summarize_with_ai(articles):
                 return response.text
             except Exception as e:
                 last_err = e
-                print(f"[警告] {model_name} 暂不可用 ({e})，等待 5 秒后重试或切换备用模型...")
+                print(f"[警告] {model_name} 暂不可用 ({e})，等待 5 秒后重试或切换下一个模型...")
                 time.sleep(5)
     raise last_err
 
