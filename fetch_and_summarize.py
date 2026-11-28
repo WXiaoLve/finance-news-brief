@@ -1,22 +1,36 @@
 import os
-import json
 import sqlite3
 import hashlib
+import smtplib
 import urllib.request
+from email.mime.text import MIMEText
+from email.header import Header
 from datetime import datetime, timezone
 import feedparser
 from google import genai
 
 RSS_FEEDS = {
+    # 宏观与央行
     "Federal Reserve": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "CNBC Economy": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
+    # 综合国际与地缘政治
+    "BBC World": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "BBC Business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "NYTimes World": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml",
+    "NPR News": "https://feeds.npr.org/1001/rss.xml",
+    # 华尔街市场要闻
     "CNBC Top News": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+    "MarketWatch Top": "https://feeds.marketwatch.com/marketwatch/topstories/",
+    # 科技与核心权重股
     "CNBC Tech": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910",
-    "Yahoo Finance": "https://feeds.marketwatch.com/marketwatch/topstories/",
+    "BBC Tech": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "Apple Newsroom": "https://www.apple.com/newsroom/rss-feed.rss",
+    "NVIDIA Blog": "https://blogs.nvidia.com/feed/",
 }
 
 DB_PATH = "news.db"
-BRIEF_OUTPUT_PATH = "latest_brief.json"
+MAX_PER_FEED = 25
+MAX_AI_ARTICLES = 250
 
 
 def init_db():
@@ -33,7 +47,7 @@ def init_db():
     return conn
 
 
-def fetch_new_articles(conn, max_per_feed=8):
+def fetch_new_articles(conn, max_per_feed=MAX_PER_FEED):
     new_items = []
     cursor = conn.cursor()
     headers = {"User-Agent": "Mozilla/5.0 (FinanceBriefBot/1.0)"}
@@ -51,7 +65,7 @@ def fetch_new_articles(conn, max_per_feed=8):
         for entry in feed.entries[:max_per_feed]:
             link = entry.get("link", "").strip()
             title = entry.get("title", "").strip()
-            summary = entry.get("summary", "").strip()[:400]
+            summary = entry.get("summary", "").strip()[:600]
             if not link or not title:
                 continue
 
@@ -81,22 +95,22 @@ def mark_as_seen(conn, articles):
 
 def summarize_with_ai(articles):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    selected = articles[:35]
     raw_text = "\n\n".join([
         f"[{i+1}] 来源: {a['source']}\n标题: {a['title']}\n摘要: {a['summary']}\n链接: {a['link']}"
-        for i, a in enumerate(selected)
+        for i, a in enumerate(articles)
     ])
 
     prompt = f"""
-你是一名冷静、客观的买方投研助理。请阅读以下最新抓取的权威财经新闻，提炼一份【每日投研事实简报】。
+你是一名冷静、客观的全球宏观与科技投研助理。请阅读以下最新抓取的 {len(articles)} 条国际与财经新闻（包含 BBC、NYT、NPR、美联储、CNBC 等），提炼一份高密度的【每日全球政经与投研简报】。
 规则：
-1. 剔除无实质原因的日常股价涨跌播报、分析师主观喊单、情绪化标题党。
-2. 重点保留：美联储政策与宏观数据（通胀/就业/利率）、核心科技与权重股（AAPL、英伟达、微软及纳指成分股）的实质性业务、财报与监管动态。
-3. 使用简体中文，排版清爽，不要用复杂的 Markdown 星号符号（因为要直接显示在桌面弹窗里），用【】和数字序号分三部分输出：
-   【一、宏观与流动性核心动态】
-   【二、科技与重点公司实质进展】
-   【三、今日潜在风险或变量】
-4. 每条要点保持客观陈述，末尾附上来源名称。
+1. 自动过滤纯娱乐、体育、地方琐事及无实质原因的日常股价涨跌播报。
+2. 对同一事件的多家媒体报道进行合并去重，保留最核心的事实细节与多方视角。
+3. 重点保留并按以下四个板块输出（简体中文，排版清爽易读）：
+   【一、全球地缘与重大国际动态】（重大国际冲突、外交/关税制裁、关键航道与能源供应链变化）
+   【二、美联储与宏观经济风向】（利率决议、通胀/就业数据、央行表态与财政政策）
+   【三、科技、AI与核心权重股进展】（苹果、英伟达、微软及大型科技/半导体公司的实质业务、产品与监管动态）
+   【四、跨市场联动与潜在风险提示】（上述国际或政策事件可能对美股、大宗商品或汇率带来的传导影响）
+4. 每条要点保持客观事实陈述，末尾附上来源名称与原始链接。
 
 新闻数据：
 {raw_text}
@@ -108,29 +122,40 @@ def summarize_with_ai(articles):
     return response.text
 
 
+def send_email(subject, body_text):
+    sender = os.environ["GMAIL_ADDRESS"]
+    app_password = os.environ["GMAIL_APP_PASSWORD"]
+    receiver = os.environ.get("RECEIVER_EMAIL", sender)
+
+    msg = MIMEText(body_text, "plain", "utf-8")
+    msg["From"] = f"Global Brief Bot <{sender}>"
+    msg["To"] = receiver
+    msg["Subject"] = Header(subject, "utf-8")
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+        server.login(sender, app_password)
+        server.sendmail(sender, [receiver], msg.as_string())
+
+
 def main():
     conn = init_db()
     articles = fetch_new_articles(conn)
     if not articles:
-        print("暂无新增新闻。")
+        print("暂无新增新闻，跳过发送。")
         conn.close()
         return
 
-    print(f"抓取到 {len(articles)} 条新资讯，正在生成 AI 简报...")
-    brief_text = summarize_with_ai(articles)
+    selected = articles[:MAX_AI_ARTICLES]
+    print(f"抓取到 {len(articles)} 条新资讯，正在全量分析前 {len(selected)} 条...")
+    brief_text = summarize_with_ai(selected)
 
-    payload = {
-        "brief_id": datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
-        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "article_count": len(articles),
-        "content": brief_text
-    }
-    with open(BRIEF_OUTPUT_PATH, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    subject = f"🌍 每日全球政经与投研简报 ({today_str} | {len(selected)}条增量)"
+    send_email(subject, brief_text)
 
-    mark_as_seen(conn, articles)
+    mark_as_seen(conn, selected)
     conn.close()
-    print("已更新 latest_brief.json。")
+    print("邮件发送成功，去重库已更新。")
 
 
 if __name__ == "__main__":
