@@ -1,4 +1,5 @@
 import os
+import time
 import sqlite3
 import hashlib
 import smtplib
@@ -115,11 +116,22 @@ def summarize_with_ai(articles):
 新闻数据：
 {raw_text}
 """
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-    )
-    return response.text
+    models_to_try = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    last_err = None
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                print(f"正在调用模型 {model_name} (第 {attempt + 1} 次尝试)...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                return response.text
+            except Exception as e:
+                last_err = e
+                print(f"[警告] {model_name} 暂不可用 ({e})，等待 5 秒后重试或切换备用模型...")
+                time.sleep(5)
+    raise last_err
 
 
 def send_email(subject, body_text):
