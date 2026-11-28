@@ -1,0 +1,36 @@
+name: Daily Finance Brief
+
+on:
+  schedule:
+    - cron: '0 15 * * 1-5'  # 每周一至周五 UTC 15:00（美西早上 7:00）自动运行
+  workflow_dispatch:         # 支持网页端手动点按钮测试
+
+permissions:
+  contents: write
+
+jobs:
+  generate-brief:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch and summarize
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python fetch_and_summarize.py
+
+      - name: Commit updated db and latest brief
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add news.db latest_brief.json
+          git diff --staged --quiet || git commit -m "chore: update daily brief"
+          git push
